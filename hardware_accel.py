@@ -79,6 +79,39 @@ def detect_compute(torch_module=None) -> list[ComputeCapability]:
     ]
 
 
+def _best_cuda_device(torch_module=None) -> str:
+    """Choose the visible CUDA/ROCm GPU with the most free VRAM."""
+    if torch_module is None:
+        try:
+            import torch as torch_module  # type: ignore
+        except Exception:
+            return "cuda"
+    cuda_api = getattr(torch_module, "cuda", None)
+    if cuda_api is None:
+        return "cuda"
+    device_count_fn = getattr(cuda_api, "device_count", None)
+    mem_info_fn = getattr(cuda_api, "mem_get_info", None)
+    if not callable(device_count_fn) or not callable(mem_info_fn):
+        return "cuda"
+    try:
+        count = int(device_count_fn())
+    except Exception:
+        return "cuda"
+    if count <= 1:
+        return "cuda"
+    best_idx = 0
+    best_free = -1
+    for idx in range(count):
+        try:
+            free_bytes, _total_bytes = mem_info_fn(idx)
+            if int(free_bytes) > best_free:
+                best_free = int(free_bytes)
+                best_idx = idx
+        except Exception:
+            continue
+    return "cuda" if best_idx == 0 else f"cuda:{best_idx}"
+
+
 def select_compute_device(requested: str, torch_module=None, gpu_enabled: bool = True) -> tuple[str, str]:
     """Resolve a public backend name to the device string Whisper expects."""
     requested = (requested or "auto").lower()
@@ -88,10 +121,10 @@ def select_compute_device(requested: str, torch_module=None, gpu_enabled: bool =
     if requested in ("cuda", "rocm"):
         if not capabilities[requested].available:
             raise RuntimeError(f"Requested compute backend '{requested}' is not available")
-        return "cuda", requested
+        return _best_cuda_device(torch_module), requested
     for backend in ("rocm", "cuda"):
         if capabilities[backend].available:
-            return "cuda", backend
+            return _best_cuda_device(torch_module), backend
     return "cpu", "cpu"
 
 

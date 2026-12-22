@@ -34,6 +34,19 @@ class ComputeDetectionTests(unittest.TestCase):
         torch = fake_torch(available=True, hip="7.13")
         self.assertEqual(hardware_accel.select_compute_device("auto", torch, False), ("cpu", "cpu"))
 
+    def test_multi_gpu_prefers_device_with_most_free_vram(self):
+        torch = types.SimpleNamespace(
+            version=types.SimpleNamespace(hip="7.0", cuda=None),
+            cuda=types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda _: "Radeon R9700",
+                device_count=lambda: 2,
+                mem_get_info=lambda idx: (2_000_000_000, 32_000_000_000) if idx == 0 else (10_000_000_000, 32_000_000_000),
+            ),
+        )
+        device, backend = hardware_accel.select_compute_device("auto", torch)
+        self.assertEqual((device, backend), ("cuda:1", "rocm"))
+
 
 class EncoderCommandTests(unittest.TestCase):
     def test_vaapi_upload_filter_is_appended(self):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import sys
+import gc
 import signal
 import time
 
@@ -196,10 +197,26 @@ def resolve_compute_device():
     return device, backend
 
 
-def load_whisper_model():
+def _is_gpu_oom_error(error: BaseException) -> bool:
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(error, oom_cls):
+        return True
+    text = str(error).lower()
+    return (
+        "out of memory" in text
+        and any(tok in text for tok in ("hip", "cuda", "gpu", "vram", "rocm"))
+    )
+
+
+def load_whisper_model(force_device=None):
     model_name = RUNTIME_HARDWARE["transcription_model"] or CONFIG["transcription"]["model_size"]
-    device, backend = resolve_compute_device()
-    print(f"  > Compute backend: {backend.upper()}")
+    if force_device is not None:
+        device = force_device
+        backend = "cpu" if str(force_device) == "cpu" else RUNTIME_HARDWARE.get("resolved_compute", "rocm")
+        RUNTIME_HARDWARE["resolved_compute"] = backend
+    else:
+        device, backend = resolve_compute_device()
+    print(f"  > Compute backend: {backend.upper()} ({device})")
     model_cache = os.path.expanduser(f"~/.cache/whisper/{model_name}.pt")
     model = whisper.load_model(model_cache if os.path.isfile(model_cache) else model_name, device=device)
     return model, device, backend
@@ -246,17 +263,45 @@ def transcribe_source(media_path):
         try:
             if provider == "openai_whisper":
                 print(f"🎙️ Transcribing with PyTorch Whisper ({model_name})...")
-                model, device, _ = load_whisper_model()
-                result = transcribe_media(
-                    media_path,
-                    provider=provider,
-                    whisper_model=model,
-                    openai_model_name=model_name,
-                    openai_accelerated=accelerated,
-                    openai_options={"verbose": False, "word_timestamps": True},
-                    language=backend_language,
-                    ffmpeg_bin=RUNTIME_HARDWARE["ffmpeg_bin"],
-                )
+                try:
+                    model, device, _ = load_whisper_model()
+                    result = transcribe_media(
+                        media_path,
+                        provider=provider,
+                        whisper_model=model,
+                        openai_model_name=model_name,
+                        openai_accelerated=str(device).startswith("cuda"),
+                        openai_options={"verbose": False, "word_timestamps": True},
+                        language=backend_language,
+                        ffmpeg_bin=RUNTIME_HARDWARE["ffmpeg_bin"],
+                    )
+                except Exception as gpu_err:
+                    allow_cpu_fallback = (
+                        str(RUNTIME_HARDWARE.get("compute_device") or "auto").lower() == "auto"
+                        and _is_gpu_oom_error(gpu_err)
+                    )
+                    if not allow_cpu_fallback:
+                        raise
+                    print(
+                        f"  ⚠️  GPU VRAM exhausted during Whisper ({gpu_err}); "
+                        "retrying PyTorch Whisper on CPU..."
+                    )
+                    if model is not None:
+                        del model
+                        model = None
+                    release_compute_cache(device or "cuda")
+                    gc.collect()
+                    model, device, _ = load_whisper_model(force_device="cpu")
+                    result = transcribe_media(
+                        media_path,
+                        provider=provider,
+                        whisper_model=model,
+                        openai_model_name=model_name,
+                        openai_accelerated=False,
+                        openai_options={"verbose": False, "word_timestamps": True},
+                        language=backend_language,
+                        ffmpeg_bin=RUNTIME_HARDWARE["ffmpeg_bin"],
+                    )
             elif provider == "whisper_cpp":
                 print(f"🎙️ Transcribing with whisper.cpp ({cpp_model_name})...")
                 result = transcribe_media(
@@ -299,7 +344,7 @@ def transcribe_source(media_path):
 
 
 def release_compute_cache(device):
-    if device == "cuda":
+    if str(device or "").startswith("cuda"):
         torch.cuda.empty_cache()
 
 GENERIC_KEYWORDS = {
